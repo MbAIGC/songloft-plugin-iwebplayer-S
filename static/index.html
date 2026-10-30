@@ -3625,6 +3625,11 @@
               }
           } else {
               window.scrollToCurrentSong();
+              // 🌟 跟进上游 v1.3.12：WebView 被冻结 / 换网回来时，小爱那条 socket 往往是半死的
+              //    （对端已断、本地没收到 close），不能等 30 秒 ping 失败才自愈
+              if (window.MiotManager && typeof window.MiotManager.resumeAfterForeground === 'function') {
+                  window.MiotManager.resumeAfterForeground();
+              }
               if (currentIndex !== -1 && audioEl.paused) {
                   const isSrcEmpty = !audioEl.src || audioEl.src === window.location.href || audioEl.src.includes('blob:');
                   if (window._wasPlayingBeforeHidden) {
@@ -3955,7 +3960,11 @@
                   if (actualPlayingPl === currentPlaylist && actualPlayingSong === currentSongName) {
                       const timeWrap = document.getElementById(`time-wrap-${currentIndex}`);
                       if (timeWrap) {
-                        timeWrap.innerHTML = `<div style="display: flex; align-items: center; font-size: 11px; color: var(--primary); font-variant-numeric: tabular-nums; margin-left: 8px; flex-shrink: 0; font-weight: 500;">${window.SVG_ICONS.stopwatch}${window.formatTime(current)}</div>`;
+                        // 🌟 跟进上游 v1.3.11：图标与渲染层保持一致 —— 云端续播用云时钟，本地续播/自动记忆用秒表
+                        const liveSvg = window.getPlaylistConfig(actualPlayingPl).resumeLocal === 'global'
+                            ? window.SVG_ICONS.cloud_clock
+                            : window.SVG_ICONS.stopwatch;
+                        timeWrap.innerHTML = `<div style="display: flex; align-items: center; font-size: 11px; color: var(--primary); font-variant-numeric: tabular-nums; margin-left: 8px; flex-shrink: 0; font-weight: 500;">${liveSvg}${window.formatTime(current)}</div>`;
                       }
                   }
               }

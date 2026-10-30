@@ -29,6 +29,8 @@
         },
         wsStatus: null,
         pingTimer: null,
+        reconnectTimer: null, // 🌟 跟进上游 v1.3.12：WS 断线的退避重连定时器
+        pollTimer: null,      // 🌟 跟进上游 v1.3.12：WS 断线期间的 HTTP 轮询兜底
 
         // 🌟 虚拟时钟引擎参数
         virtualClockId: null,
@@ -40,6 +42,11 @@
         _stateLockTime: 0,
         _seekLockTime: 0,
         _maxEstPos: 0,
+        // 🌟 跟进上游 v1.3.12
+        //    _savedLocalState：切向小爱时备份的本机现场（歌单/索引/进度/是否在放）
+        //    _hasAutoJumped：这台音箱这次是否真的活跃过。false = 幽灵态，后端推来的都是残影
+        _savedLocalState: null,
+        _hasAutoJumped: false,
         _pushPlaylistSignature: '',
         _pushPlaylistId: null,
 
@@ -79,6 +86,7 @@
 
             if (this.currentDevice && this.currentDevice.type === 'miot') {
                 document.body.classList.add('miot-mode');
+                this._hasAutoJumped = false; // 冷启动连上音箱，同样从幽灵态开始
                 this.connectStatusWs(this.currentDevice.accountId, this.currentDevice.id);
                 this.startVirtualClock();
             }
@@ -251,6 +259,21 @@
 
         // 核心切换逻辑
         selectDevice: function(id, type, accountId, name) {
+            // 🌟 跟进上游 v1.3.12：切向小爱时本机必须立刻闭嘴（否则音箱 + 本机双声），
+            //    并把本机现场原样备份下来，切回来时照着还原。
+            const prevType = this.currentDevice.type;
+            const audioEl = document.getElementById('audio');
+
+            if (prevType === 'local' && type === 'miot') {
+                this._savedLocalState = {
+                    playlist: window.currentPlaylist,
+                    index: window.currentIndex,
+                    time: audioEl ? audioEl.currentTime : 0,
+                    wasPlaying: !!(audioEl && !audioEl.paused)
+                };
+                if (audioEl && !audioEl.paused) audioEl.pause();
+            }
+
             this.currentDevice = { id, type, accountId, name };
             const deviceVal = document.getElementById('device-val');
             if (deviceVal) {
@@ -271,8 +294,9 @@
             }
 
             if (type === 'miot') {
+                // 每次切向小爱都重新进入幽灵态，等它真的开始播放再采信它推来的歌
+                this._hasAutoJumped = false;
                 this.connectStatusWs(accountId, id);
-                // ... 下面保持原样 ...
                 this.startVirtualClock();
             } else {
                 this.disconnectStatusWs();
@@ -293,6 +317,24 @@
                 const storedMode = parseInt(localStorage.getItem('iwebplayer-s.local_play_mode'));
                 window.playMode = isNaN(storedMode) ? 1 : storedMode;
                 if (window.updatePlayModeUI) window.updatePlayModeUI();
+
+                // 🌟 跟进上游 v1.3.12：还原本机现场。
+                //    严格按「切走前是否在放」决定起不起播——切走前是暂停，切回来也得是暂停。
+                if (this._savedLocalState && typeof window.playSong === 'function') {
+                    const { playlist, index, time, wasPlaying } = this._savedLocalState;
+                    if (index !== -1) {
+                        // 看小爱期间用户可能已切到别的歌单，先静默切回来，避免点错列表
+                        if (playlist && window.currentPlaylist !== playlist && typeof window.switchPlaylistSilently === 'function') {
+                            window.switchPlaylistSilently(playlist);
+                        }
+                        window.playSong(index, !!wasPlaying, time, { resumeKind: 'session' });
+                    }
+                    this._savedLocalState = null;
+                } else if (audioEl && audioEl.src && audioEl.src !== window.location.href) {
+                    // 兜底：现场被清掉了但播放器还挂着上一首，直接唤醒
+                    audioEl.play().catch(() => {});
+                    if (window.updatePlayButtonUI) window.updatePlayButtonUI(true);
+                }
             }
 
             // 强行刷新一次底部按钮，防止切回来后图标错乱
@@ -351,6 +393,16 @@
         // 向小爱音箱下发 暂停/继续 指令
         togglePlay: async function() {
             if (this.currentDevice.type !== 'miot') return;
+
+            // 🌟 跟进上游 v1.3.12：幽灵态下的无脑 toggle 拦截。
+            //    刚切到一台空闲音箱时发 toggle，音箱会自己唤醒「脑子里那首上次的歌」，
+            //    和界面高亮的完全对不上。此时应当把界面这首当作新歌推过去。
+            if (!this._hasAutoJumped && !window.isPlaying) {
+                if (window.currentIndex !== -1 && typeof window.playSong === 'function') {
+                    window.playSong(window.currentIndex, true);
+                    return;
+                }
+            }
 
             // 🌟 1. 明确我们期望的目标状态 (想播放设为 true，想暂停设为 false)
             const targetState = !window.isPlaying;
@@ -634,6 +686,7 @@
         // 断开 WebSocket
         disconnectStatusWs: function() {
             if (this.wsStatus) {
+                this.wsStatus.onclose = null; // 🌟 主动断开时屏蔽 onclose，否则会触发自动重连
                 this.wsStatus.close();
                 this.wsStatus = null;
             }
@@ -641,10 +694,18 @@
                 clearInterval(this.pingTimer);
                 this.pingTimer = null;
             }
+            if (this.reconnectTimer) {
+                clearTimeout(this.reconnectTimer);
+                this.reconnectTimer = null;
+            }
+            if (this.pollTimer) {
+                clearInterval(this.pollTimer);
+                this.pollTimer = null;
+            }
         },
 
-        // 连接播放状态 WebSocket
-        connectStatusWs: function(accountId, deviceId) {
+        // 连接播放状态 WebSocket（带指数退避重连 + HTTP 轮询兜底）
+        connectStatusWs: function(accountId, deviceId, retryCount = 0) {
             this.disconnectStatusWs();
 
             const token = typeof window.getAccessToken === 'function' ? window.getAccessToken() : '';
@@ -653,10 +714,33 @@
             const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
             const wsUrl = `${protocol}//${window.location.host}/api/v1/jsplugin/miot/status/ws?account_id=${accountId}&device_id=${deviceId}&access_token=${token}`;
 
+            // 🌟 跟进上游 v1.3.12：WS 断线时每 2 秒拉一次状态，保证进度/歌名不会冻在断线那一刻
+            const startFallbackPolling = () => {
+                if (this.pollTimer) return;
+                this.pollTimer = setInterval(async () => {
+                    // 已经切回本机或换了设备，立刻停止轮询
+                    if (this.currentDevice.type !== 'miot' || this.currentDevice.id !== deviceId) {
+                        clearInterval(this.pollTimer);
+                        this.pollTimer = null;
+                        return;
+                    }
+                    try {
+                        const res = await fetch(`/api/v1/jsplugin/miot/player/status?account_id=${accountId}&device_id=${deviceId}`);
+                        const data = await res.json();
+                        if (data.success && data.data) this.syncUIWithMiotStatus(data.data);
+                    } catch (e) {}
+                }, 2000);
+            };
+
             try {
                 this.wsStatus = new WebSocket(wsUrl);
 
                 this.wsStatus.onopen = () => {
+                    retryCount = 0; // 连接成功，重置退避
+                    if (this.pollTimer) {
+                        clearInterval(this.pollTimer); // WS 活了，立刻停掉 HTTP 兜底
+                        this.pollTimer = null;
+                    }
                     this.pingTimer = setInterval(() => {
                         if (this.wsStatus && this.wsStatus.readyState === WebSocket.OPEN) {
                             this.wsStatus.send(JSON.stringify({ type: 'ping' }));
@@ -673,11 +757,50 @@
                     } catch (e) {}
                 };
 
-                this.wsStatus.onclose = () => {
-                    if (this.pingTimer) clearInterval(this.pingTimer);
+                this.wsStatus.onerror = () => {
+                    // onerror 之后浏览器还会触发 onclose，重连统一交给 onclose 处理
                 };
 
-            } catch (e) {}
+                this.wsStatus.onclose = () => {
+                    if (this.pingTimer) { clearInterval(this.pingTimer); this.pingTimer = null; }
+                    this.wsStatus = null;
+
+                    // 用户还在这台音箱上才自救：先开轮询稳住 UI，再指数退避重连（1s / 2s / 4s… 上限 15s）
+                    if (this.currentDevice.type === 'miot' && this.currentDevice.id === deviceId) {
+                        startFallbackPolling();
+                        const delay = Math.min(1000 * Math.pow(2, retryCount), 15000);
+                        this.reconnectTimer = setTimeout(() => {
+                            this.connectStatusWs(accountId, deviceId, retryCount + 1);
+                        }, delay);
+                    }
+                };
+
+            } catch (e) {
+                startFallbackPolling();
+            }
+        },
+
+        // 🌟 回前台唤醒（上游只做了断线重连，没管「半死 socket」这个 WebView 专属坑）：
+        //    App 被系统冻结或换了网络后回来，socket 经常是对端已断、本地却没收到 close，
+        //    要等 30 秒的 ping 超时才会自愈。这里主动查活：真断了立刻重连，还活着就补拉一次状态校准。
+        resumeAfterForeground: function() {
+            if (this.currentDevice.type !== 'miot') return;
+            const ws = this.wsStatus;
+            // CONNECTING(0) 时别插队打架；CLOSING(2)/CLOSED(3) 或压根没有 → 立刻补连
+            if (!ws || ws.readyState === 2 || ws.readyState === 3) {
+                this.connectStatusWs(this.currentDevice.accountId, this.currentDevice.id);
+                return;
+            }
+            if (ws.readyState !== 1) return;
+
+            fetch(`/api/v1/jsplugin/miot/player/status?account_id=${this.currentDevice.accountId}&device_id=${this.currentDevice.id}`)
+                .then(r => r.json())
+                .then(data => {
+                    if (data && data.success && data.data && this.currentDevice.type === 'miot') {
+                        this.syncUIWithMiotStatus(data.data);
+                    }
+                })
+                .catch(() => {});
         },
 
         // 🌟 3. 神级虚拟时钟：推演真实秒数，实现 60FPS 丝滑滚动
@@ -736,19 +859,25 @@
         syncUIWithMiotStatus: function(data) {
             if (this.currentDevice.type !== 'miot') return;
 
-            let position = parseFloat(data.position) || 0;
-            const duration = parseFloat(data.duration) || 0;
-
-            // 🌟 进度保护锁：刚拖拽过进度条（3 秒内）时，拒收服务器传来的落后进度
-            if (this._seekLockTime && Date.now() < this._seekLockTime) {
-                position = this.lastWsPos;
-            }
-
             let isPlaying = data.state === 'playing';
 
             // 🌟 状态保护锁：刚点击播放/暂停（4 秒内）时，维持用户的目标状态，忽略滞后的推送
             if (this._stateLockTime && Date.now() < this._stateLockTime) {
                 isPlaying = this.isWsPlaying;
+            }
+
+            // 🌟 跟进上游 v1.3.12：幽灵态隔离墙。
+            //    刚切到一台空闲音箱时，后端仍会推送它「上一次的残影」（旧歌名 / 旧进度），
+            //    照单全收会把界面拽去显示一首根本没在放的歌。判定：还没见它活跃过 + 现在没在放 = 幽灵态。
+            const isGhostState = !this._hasAutoJumped && !isPlaying;
+            if (!isGhostState) this._hasAutoJumped = true;
+
+            let position = isGhostState ? 0 : (parseFloat(data.position) || 0);
+            let duration = isGhostState ? 0 : (parseFloat(data.duration) || 0);
+
+            // 🌟 进度保护锁：刚拖拽过进度条（3 秒内）时，拒收服务器传来的落后进度
+            if (this._seekLockTime && Date.now() < this._seekLockTime) {
+                position = this.lastWsPos;
             }
 
             // 🌟 2. 不马上粗暴刷新时间！只把数据喂给虚拟时钟
@@ -763,6 +892,8 @@
             if (timeDurationEl && duration > 0) {
                 const durText = window.formatTime(duration);
                 if (timeDurationEl.innerText !== durText) timeDurationEl.innerText = durText;
+            } else if (isGhostState && timeDurationEl) {
+                timeDurationEl.innerText = '00:00';
             }
 
             // ② 状态兜底与纠偏（如果乐观更新出错，WS推来的真实状态会纠正图标）
@@ -782,14 +913,17 @@
                 const timeCurrentEl = document.getElementById('time-current');
                 if (timeCurrentEl) timeCurrentEl.innerText = window.formatTime(position);
                 const progressBar = document.getElementById('progress-bar');
-                if (progressBar && duration > 0) progressBar.style.width = (position / duration * 100) + '%';
+                if (progressBar) {
+                    progressBar.style.width = duration > 0 ? (position / duration * 100) + '%' : '0%';
+                }
             }
 
             // ④ 🤖 自动感知切歌（利用前端原生逻辑更新 UI 并抓取封面歌词）
             if (data.current_song && data.current_song.title) {
                 const newSongName = data.current_song.artist ? `${data.current_song.title} - ${data.current_song.artist}` : data.current_song.title;
 
-                if (window.currentSongName !== newSongName && window.songList) {
+                // 🌟 幽灵态下这条线绝对不允许跨过：否则每次心跳都会把界面跳去放残影那首歌
+                if (!isGhostState && window.currentSongName !== newSongName && window.songList) {
                     this._maxEstPos = 0; // 🌟 音箱自己切歌了，强制重置最高水位线
                     const targetIdx = window.songList.findIndex(item => window.getSongNameObj(item) === newSongName);
                     if (targetIdx !== -1) {

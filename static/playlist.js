@@ -520,7 +520,8 @@
                     let recents = window.ConfigManager.get('config', 'playback.recent_playlists') || [];
                     recents = recents.filter(k => k !== key);
                     recents.unshift(key);
-                    if (recents.length > 3) recents = recents.slice(0, 3);
+                    // 🌟 跟进上游 v1.3.11：多存一个，因为渲染时要先剔除「当前歌单」，再取前 3 个
+                    if (recents.length > 4) recents = recents.slice(0, 4);
                     window.ConfigManager.set('config', 'playback.recent_playlists', recents);
 
                     setTimeout(() => { if (typeof window.initPlaylistDropdown === 'function') window.initPlaylistDropdown(); }, 300);
@@ -631,7 +632,10 @@
 
         // 1. 率先插入最近播放的 3 个歌单 (置顶第一行)
         let recents = window.ConfigManager.get('config', 'playback.recent_playlists') || [];
-        recents = recents.filter(k => allCleanKeys.includes(k)); // 过滤掉被删掉的歌单
+        // 🌟 跟进上游 v1.3.11：过滤掉被删掉的歌单，同时剔除「当前正在显示的这首」——
+        //    否则第一颗胶囊永远是当前歌单，点它等于没点，白白占掉一格。
+        recents = recents.filter(k => allCleanKeys.includes(k) && k !== defaultKey);
+        recents = recents.slice(0, 3); // 缓存 4 个，剔除当前后最多剩 3 个，截断兜底
 
         if (recents.length > 0) {
             const recentDiv = document.createElement('div');
@@ -1208,9 +1212,19 @@
                 //    总开关关闭 / 歌单续播关闭时那个时间不会被恢复，显示出来纯属误导。
                 const plConf = window.getPlaylistConfig(window.currentPlaylist);
                 const targetSvg = plConf.resumeLocal === 'global' ? window.SVG_ICONS.cloud_clock : window.SVG_ICONS.stopwatch;
-                const history = JSON.parse(localStorage.getItem('iwebplayer-s.resume_history') || '{}');
-                const list = history[window.currentPlaylist] || [];
-                const found = list.find(item => item.name === songName);
+                // 🌟 跟进上游 v1.3.11：角标必须与播放器读「同一个进度源」。
+                //    播放器恢复进度读的是 ConfigManager 的 playback.positions.<歌单>.history，
+                //    而角标此前读 localStorage 里另一份 resume_history（只有云端续播那条路会写），
+                //    于是「本地续播 / 全局自动记忆」的歌单一旦重绘（全仓 23 处调用）或刷新，
+                //    角标就凭空消失，进度却照样能恢复。
+                const memList = window.ConfigManager.get('config', `playback.positions.${window.currentPlaylist}.history`) || [];
+                let found = memList.find(item => item.name === songName);
+                if (!(found && found.time > 0)) {
+                    // 兼容升级：老版本把角标数据只写在 localStorage 里，读一次当兜底
+                    const history = JSON.parse(localStorage.getItem('iwebplayer-s.resume_history') || '{}');
+                    const list = history[window.currentPlaylist] || [];
+                    found = list.find(item => item.name === songName);
+                }
                 if (found && found.time > 0) {
                     timeTagHtml = `<div style="display: flex; align-items: center; font-size: 11px; color: var(--primary); font-variant-numeric: tabular-nums; margin-left: 8px; flex-shrink: 0; font-weight: 500;">${targetSvg}${window.formatTime(found.time)}</div>`;
                 } else {
@@ -1358,12 +1372,12 @@
                             if (timeWrap) {
                                 timeWrap.innerHTML = `<div style="display: flex; align-items: center; font-size: 11px; color: var(--primary); font-variant-numeric: tabular-nums; margin-left: 8px; flex-shrink: 0; font-weight: 500;">${window.SVG_ICONS.cloud_clock}${window.formatTime(cTime)}</div>`;
                             }
-                            let history = JSON.parse(localStorage.getItem('iwebplayer-s.resume_history') || '{}');
-                            let list = history[window.currentPlaylist] || [];
-                            list = list.filter(item => item.name !== cSong);
-                            list.unshift({ name: cSong, time: cTime });
-                            history[window.currentPlaylist] = list;
-                            localStorage.setItem('iwebplayer-s.resume_history', JSON.stringify(history));
+                            // 🌟 跟进上游 v1.3.11：云端断点写进「播放器真正读取的那个」进度源，不另开一份
+                            let memList = window.ConfigManager.get('config', `playback.positions.${window.currentPlaylist}.history`) || [];
+                            memList = memList.filter(item => item.name !== cSong);
+                            memList.unshift({ name: cSong, time: cTime });
+                            if (memList.length > 5) memList = memList.slice(0, 5);
+                            window.ConfigManager.set('config', `playback.positions.${window.currentPlaylist}.history`, memList);
                         }
                     }
                 }).catch(() => {});

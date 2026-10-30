@@ -224,14 +224,29 @@
         return num.toFixed(1) + 'x';
     };
 
+    // 🌟 锁屏键按设备分流：小爱模式下，锁屏/耳机键必须驱动音箱。
+    //    否则锁屏显示的是音箱那首歌，按「播放」却在**本机**开口 —— 与音箱双声
+    //    （这是上游 v1.3.12 治「双声」的另一半：他们只治了切换设备，没管媒体键）。
+    const isMiotDevice = () => !!(window.MiotManager && window.MiotManager.currentDevice &&
+                                  window.MiotManager.currentDevice.type === 'miot');
+
     window.setupMediaSession = function(audioEl, btnPrev, btnNext) {
         if ('mediaSession' in navigator) {
           try { navigator.mediaSession.setActionHandler('seekbackward', null); navigator.mediaSession.setActionHandler('seekforward', null); } catch (e) {}
-          navigator.mediaSession.setActionHandler('play', () => audioEl.play().catch(e => {}));
-          navigator.mediaSession.setActionHandler('pause', () => audioEl.pause());
+          navigator.mediaSession.setActionHandler('play', () => {
+            if (isMiotDevice()) { if (!window.isPlaying) window.MiotManager.togglePlay(); return; }
+            audioEl.play().catch(e => {});
+          });
+          navigator.mediaSession.setActionHandler('pause', () => {
+            if (isMiotDevice()) { if (window.isPlaying) window.MiotManager.togglePlay(); return; }
+            audioEl.pause();
+          });
           navigator.mediaSession.setActionHandler('previoustrack', () => btnPrev.click());
           navigator.mediaSession.setActionHandler('nexttrack', () => btnNext.click());
-          try { navigator.mediaSession.setActionHandler('seekto', (details) => { if (audioEl.duration) audioEl.currentTime = details.seekTime; }); } catch(e) {}
+          try { navigator.mediaSession.setActionHandler('seekto', (details) => {
+            if (isMiotDevice()) { window.MiotManager.seekTo(details.seekTime); return; }
+            if (audioEl.duration) audioEl.currentTime = details.seekTime;
+          }); } catch(e) {}
         }
     };
 
