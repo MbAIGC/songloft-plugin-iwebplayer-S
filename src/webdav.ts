@@ -67,6 +67,64 @@ function formatScanTime(): string {
     return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
 }
 
+// 🌟 跟进上游 v1.5：请求体 UTF-8 安全解析（中文节点名 / 文件夹名不乱码）
+export function parseJsonBody(req: HTTPRequest): any {
+    const body: any = (req as any).body;
+    if (!body) return {};
+    try {
+        if (typeof body === 'string') return JSON.parse(body);
+        const bytes = body as Uint8Array;
+        const TD = (globalThis as any).TextDecoder;
+        if (TD) return JSON.parse(new TD('utf-8').decode(bytes));
+        return JSON.parse(String.fromCharCode.apply(null, Array.from(bytes)));
+    } catch (e) {
+        return {};
+    }
+}
+
+// 🌟 跟进上游 v1.5：WebDAV 文件夹歌曲排序（缺失项沉底，中文走 localeCompare）
+export function sortDavSongs(songs: any[], rule?: { type?: string; order?: string }) {
+    if (!Array.isArray(songs) || songs.length <= 1 || !rule || !rule.type || rule.type === 'random') return;
+    const { type, order = 'asc' } = rule;
+
+    const cleanArtist = (v: any): string => {
+        const s = v ? String(v).trim() : '';
+        return (s === '未知歌手' || s === '未知') ? '' : s;
+    };
+    const getFileName = (idVal: any): string => {
+        if (!idVal) return '';
+        const str = String(idVal).trim();
+        if (!str || str.startsWith('dav_temp_')) return '';
+        return str.split('/').pop() || '';
+    };
+    const compareStr = (a: string, b: string): number => {
+        try { return a.localeCompare(b, 'zh-CN'); }
+        catch (e) { return a.localeCompare(b); }
+    };
+
+    songs.sort((a, b) => {
+        let valA = '', valB = '';
+        if (type === 'name') {
+            valA = getFileName(a.id);
+            valB = getFileName(b.id);
+        } else if (type === 'song') {
+            valA = a.title ? String(a.title).trim() : '';
+            valB = b.title ? String(b.title).trim() : '';
+        } else if (type === 'artist') {
+            valA = cleanArtist(a.artist);
+            valB = cleanArtist(b.artist);
+        } else {
+            return 0;
+        }
+
+        if (!valA && valB) return 1;
+        if (valA && !valB) return -1;
+        if (!valA && !valB) return 0;
+
+        return order === 'asc' ? compareStr(valA, valB) : compareStr(valB, valA);
+    });
+}
+
 // 🌐 异步递归扫描核心：数组游标出队（O(1)）+ 有界并发 + 超时/重试/取消
 async function runScanTask(session: WebDavScanSession, hostUrl: string, token: string, davId: string, rootPath: string) {
     const CONCURRENCY = 4;
@@ -76,6 +134,20 @@ async function runScanTask(session: WebDavScanSession, hostUrl: string, token: s
     // 🔐 同名目录防覆盖：记录每个已用 key 对应的完整相对路径
     const pathOwners: Record<string, string> = {};
     let lastWriteTime = Date.now();
+
+    // 🌟 跟进上游 v1.5：扫描前先取旧曲库里的排序记录，扫完按记录还原
+    let savedSorts: Record<string, { type: string; order: string }> = {};
+    try {
+        const oldCacheStr = await songloft.storage.get(`webdav_lib_${davId}`);
+        if (oldCacheStr) {
+            const oldCache = JSON.parse(typeof oldCacheStr === 'string'
+                ? oldCacheStr
+                : String.fromCharCode.apply(null, Array.from(oldCacheStr as Uint8Array)));
+            if (oldCache && oldCache.sorts && typeof oldCache.sorts === 'object') {
+                savedSorts = oldCache.sorts;
+            }
+        }
+    } catch (e) {}
 
     // ⏱️ 心跳批处理写入串行化（多 worker 并发写同一 storage key 会互相覆盖）
     let heartbeatChain: Promise<void> = Promise.resolve();
@@ -88,6 +160,7 @@ async function runScanTask(session: WebDavScanSession, hostUrl: string, token: s
                 folders: Object.keys(resultLibrary).length,
                 songs: totalSongs,
                 time: formatScanTime(),
+                sorts: savedSorts,
                 library: resultLibrary
             };
             await songloft.storage.set(`webdav_lib_${davId}`, JSON.stringify(libData));
@@ -177,6 +250,8 @@ async function runScanTask(session: WebDavScanSession, hostUrl: string, token: s
                 if (audioItems.length > 0) {
                     const key = webdavKeyForFolder(pathOwners, currentPath);
                     pathOwners[key] = currentPath === '/' ? '' : currentPath.replace(/^\/+/, '');
+                    // 🌟 跟进上游 v1.5：新扫出的目录若已有历史排序记录，当场按记录排好
+                    if (savedSorts[key]) sortDavSongs(audioItems, savedSorts[key]);
                     resultLibrary[key] = audioItems;
                     session.foldersCount++;
                 }
@@ -191,10 +266,21 @@ async function runScanTask(session: WebDavScanSession, hostUrl: string, token: s
             let totalSongs = 0;
             for (const list of Object.values(resultLibrary)) totalSongs += list.length;
 
+            // 🌟 跟进上游 v1.5：只保留本次扫描仍然存在的目录的排序记录
+            const cleanedSorts: Record<string, { type: string; order: string }> = {};
+            for (const folderName of Object.keys(resultLibrary)) {
+                if (savedSorts[folderName]) {
+                    cleanedSorts[folderName] = savedSorts[folderName];
+                    sortDavSongs(resultLibrary[folderName], cleanedSorts[folderName]);
+                }
+            }
+            savedSorts = cleanedSorts;
+
             const libData = {
                 folders: Object.keys(resultLibrary).length,
                 songs: totalSongs,
                 time: formatScanTime(),
+                sorts: cleanedSorts,
                 library: resultLibrary
             };
             await songloft.storage.set(`webdav_lib_${davId}`, JSON.stringify(libData));
@@ -261,6 +347,51 @@ export function setupWebDAVRoutes(router: any) {
             return jsonResponse(parsed && typeof parsed === 'object' ? parsed : {});
         } catch (e) {
             return jsonResponse({});
+        }
+    });
+
+    // 4. 🌟 跟进上游 v1.5：保存 WebDAV 文件夹排序规则并落盘更新顺序
+    router.post('/dav/sort', async (req: HTTPRequest) => {
+        const data = parseJsonBody(req);
+        const { davId, folder, type, order, sortedIds } = data;
+        if (!davId || !folder || !type || type === 'random') {
+            return jsonResponse({ error: "Invalid parameters" }, 400);
+        }
+
+        const cacheStr = await songloft.storage.get(`webdav_lib_${davId}`);
+        if (!cacheStr) return jsonResponse({ error: "Library not found" }, 404);
+
+        try {
+            const libData = JSON.parse(typeof cacheStr === 'string'
+                ? cacheStr
+                : String.fromCharCode.apply(null, Array.from(cacheStr as Uint8Array)));
+            if (!libData || !libData.library) return jsonResponse({ error: "Invalid library" }, 404);
+
+            libData.sorts = (libData.sorts && typeof libData.sorts === 'object') ? libData.sorts : {};
+            libData.sorts[folder] = { type, order: order || 'asc' };
+
+            if (Array.isArray(libData.library[folder])) {
+                if (Array.isArray(sortedIds) && sortedIds.length > 0) {
+                    // 前端已按同一规则排过（含中文拼音校准），按它给的 id 顺序落盘
+                    const songMap = new Map<string, any>();
+                    for (const s of libData.library[folder]) songMap.set(String(s.id), s);
+                    const reordered: any[] = [];
+                    for (const id of sortedIds) {
+                        const found = songMap.get(String(id));
+                        if (found) { reordered.push(found); songMap.delete(String(id)); }
+                    }
+                    for (const rest of songMap.values()) reordered.push(rest);
+                    libData.library[folder] = reordered;
+                } else {
+                    sortDavSongs(libData.library[folder], libData.sorts[folder]);
+                }
+            }
+
+            await songloft.storage.set(`webdav_lib_${davId}`, JSON.stringify(libData));
+            broadcastWebDavLibrary(davId, libData);
+            return jsonResponse({ ok: true });
+        } catch (e) {
+            return jsonResponse({ error: "Failed to save sort" }, 500);
         }
     });
 

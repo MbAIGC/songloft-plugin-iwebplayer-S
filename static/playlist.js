@@ -433,6 +433,12 @@
         if (typeof window.updateSearchUI === 'function') window.updateSearchUI(targetPlaylistName);
 
         window.songList = window.getMergedSongList(targetPlaylistName);
+
+        // 🌟 跟进上游 v1.5：切歌单时让排序引擎复位（隐藏/保留工具栏、补偿手动排序手柄）
+        if (typeof window.SortEngine !== 'undefined' && typeof window.SortEngine.resetStateOnPlaylistChange === 'function') {
+            window.SortEngine.resetStateOnPlaylistChange(targetPlaylistName);
+        }
+
         if (typeof window.renderPlaylist === 'function') window.renderPlaylist();
     };
 
@@ -542,6 +548,10 @@
                     window._showBackBtn = true;
                 } else {
                     window._showBackBtn = false;
+                }
+                // 🌟 跟进上游 v1.5：切换歌单时清理排序残留 UI 状态
+                if (typeof window.SortEngine !== 'undefined' && typeof window.SortEngine.resetStateOnPlaylistChange === 'function') {
+                    window.SortEngine.resetStateOnPlaylistChange(key);
                 }
                 const backWrap = document.getElementById('back-to-grid-wrap');
                 if (backWrap) {

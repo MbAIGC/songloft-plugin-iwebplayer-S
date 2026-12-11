@@ -523,6 +523,48 @@
   @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) #loading, :root:not([data-theme="light"]) .playlist { background-color: transparent; } }
   :root[data-theme="dark"] #loading, :root[data-theme="dark"] .playlist { background-color: transparent; }
 
+  /* --- 🌟 跟进上游 v1.5：歌单内联排序工具栏（胶囊按钮版） --- */
+  .sort-inline-toolbar {
+      display: none; align-items: center; justify-content: space-between;
+      background: transparent; border: none;
+      padding: 0 12px 4px 12px; height: 30px; margin-top: -2px; flex-shrink: 0; animation: fadeIn 0.2s;
+  }
+  .sort-btn-group {
+      display: flex; align-items: center; gap: 8px; flex: 1;
+      overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch;
+  }
+  .sort-btn-group::-webkit-scrollbar { display: none; }
+  .sort-btn {
+      font-size: 12px; color: var(--text-main); cursor: pointer;
+      display: flex; align-items: center; justify-content: center;
+      height: 26px; padding: 0 12px; font-weight: 500; transition: all 0.2s; user-select: none;
+      background: var(--card-bg); border: 1px solid var(--border); border-radius: 13px;
+      white-space: nowrap; flex-shrink: 0; box-shadow: 0 2px 6px rgba(0,0,0,0.03);
+  }
+  .sort-btn:active { transform: scale(0.95); background: var(--bg-color); }
+  .sort-btn.active {
+      background: rgba(236, 72, 153, 0.08); border-color: rgba(236, 72, 153, 0.3);
+      color: var(--primary); font-weight: bold;
+  }
+  .sort-arrow { font-size: 12px; font-weight: bold; margin-left: 2px; display: inline-flex; align-items: center; transform: translateY(-1px); }
+  /* 手动拖拽模式：手柄压在卡片左侧，卡片整体右侧让位 */
+  body.manual-sort-mode .song-item { padding-left: 50px; position: relative; transition: transform 0.2s, box-shadow 0.2s; }
+  .drag-handle {
+      display: none; position: absolute; left: 0; top: 0; bottom: 0;
+      width: 50px; align-items: center; justify-content: center;
+      color: var(--text-sub); cursor: grab; z-index: 10;
+  }
+  body.manual-sort-mode .drag-handle { display: flex; }
+  .song-item.dragging-ghost {
+      opacity: 0.9; box-shadow: 0 10px 25px rgba(0,0,0,0.15) !important;
+      background: var(--card-bg) !important; border: 1px solid var(--primary) !important;
+      transform: scale(1.02); z-index: 9999 !important; cursor: grabbing;
+  }
+  .song-item.drag-placeholder { opacity: 0; }
+  /* 排序栏展开时（仅分栏需要）：把列表的顶部偏移让出 30px，列表内部滚动才不会被截断
+     —— 单执行者：状态由 SortEngine.setToolbarVisible() 维护，这里只消费这个状态类 */
+  body.sort-bar-open { --split-list-top: 88px; }
+
   .song-item { background: var(--card-bg); margin-bottom: 10px; padding: 15px; border-radius: 12px; display: flex; align-items: center; box-shadow: 0 2px 5px rgba(0,0,0,0.05); cursor: pointer; transition: transform 0.1s; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
   .song-item:active { transform: scale(0.98); }
   .song-item.playing { border: 2px solid var(--primary); }
@@ -2099,6 +2141,7 @@
   <script src="./static/idb.js?v1.0.0" defer></script>
   <script src="./static/playlist.js?v1.1.2" defer></script>
   <script src="./static/online.js?v1.1.2" defer></script>
+  <script src="./static/sort.js?v1.5.2" defer></script>
   <script src="./static/plugins.js?v1.1.1" defer></script>
   <script src="./static/player.js?v1.1.6" defer></script>
   <script src="./static/miot.js?v1.0.6" defer></script>
@@ -2354,6 +2397,7 @@
                 <li class="select-option" id="setting-refresh"><svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round" class="svg-mr-8"><polyline points="23 4 23 10 17 10"></polyline><polyline points="1 20 1 14 7 14"></polyline><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>刷新曲库</li>
                 <li class="select-option global-cover-btn disabled-text"><svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round" class="svg-mr-8"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><circle cx="8.5" cy="8.5" r="1.5"></circle><polyline points="21 15 16 10 5 21"></polyline></svg>设置封面</li>
                 <li class="select-option global-add-btn"><svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2" fill="none" class="svg-mr-8"><circle cx="12" cy="12" r="10"></circle><circle cx="12" cy="12" r="3"></circle><path d="M12 6a6 6 0 0 0-6 6"></path></svg>新建/加入歌单</li>
+                <li class="select-option hidden" id="menu-sort-playlist"><svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round" class="svg-mr-8"><path d="M3 6l3 -3l3 3M6 3v18M21 18l-3 3l-3 -3M18 21V3"></path></svg>歌曲排序</li>
                 <li class="select-option disabled global-dev-btn"><svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round" class="svg-mr-8"><rect x="8" y="2" width="8" height="4" rx="1" ry="1"></rect><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"></path><line x1="12" y1="11" x2="16" y2="11"></line><line x1="12" y1="16" x2="16" y2="16"></line><line x1="8" y1="11" x2="8.01" y2="11"></line><line x1="8" y1="16" x2="8.01" y2="16"></line></svg>调速&续播</li>
                 <li class="select-option hidden" id="menu-config-engine">
                   <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round" class="svg-mr-8"><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>
@@ -2415,6 +2459,18 @@
       </div>
 
     </div>
+  </div>
+  <!-- 🌟 跟进上游 v1.5：歌单内联排序栏 -->
+  <div class="sort-inline-toolbar" id="playlist-sort-toolbar">
+      <div class="sort-btn-group">
+          <div class="sort-btn" data-type="manual">手动</div>
+          <div class="sort-btn" data-type="name" data-order="desc">名称<span class="sort-arrow"></span></div>
+          <div class="sort-btn" data-type="song" data-order="desc">歌曲<span class="sort-arrow"></span></div>
+          <div class="sort-btn" data-type="artist" data-order="desc">歌手<span class="sort-arrow"></span></div>
+          <div class="sort-btn" data-type="recent" data-order="asc">最近<span class="sort-arrow"></span></div>
+          <div class="sort-btn" data-type="number">数字<span class="sort-arrow"></span></div>
+          <div class="sort-btn" data-type="random">随机<span class="sort-arrow"></span></div>
+      </div>
   </div>
   <ul class="playlist" id="playlist"></ul>
 <div class="playlist-grid" id="playlist-grid"></div>
@@ -3706,6 +3762,16 @@
                         const textEl = document.getElementById('menu-config-engine-text');
                         if (textEl) textEl.textContent = `配置${engineName}`;
                     }
+                }
+
+                // 🌟 跟进上游 v1.5：动态判定是否显示「歌曲排序」
+                const sortBtn = document.getElementById('menu-sort-playlist');
+                if (sortBtn) {
+                    const systemBasics = ['我的歌单', '下载', '最近新增', '所有电台', '曲库搜索', 'cache_songs', '电台收藏'];
+                    let isSortable = !systemBasics.includes(currentPlaylist);
+                    // 在线资源显示的是「歌单海报墙」时没有可排序的歌曲列表
+                    if (currentPlaylist === '在线资源' && window.currentOnlineView === 'playlist') isSortable = false;
+                    sortBtn.style.display = isSortable ? 'flex' : 'none';
                 }
 
                 gm1Opts.classList.toggle('show');
@@ -5621,6 +5687,11 @@
         }
 
         window.initPlaylistDropdown();
+
+        // 🌟 跟进上游 v1.5：初始化外置的独立排序引擎
+        if (typeof window.SortEngine !== 'undefined' && typeof window.SortEngine.init === 'function') {
+            window.SortEngine.init();
+        }
 
         const savedVol = localStorage.getItem('iwebplayer-s.player_volume') || 100;
         volumeSlider.value = savedVol; audioEl.volume = savedVol / 100; volumeText.innerText = savedVol + '%';

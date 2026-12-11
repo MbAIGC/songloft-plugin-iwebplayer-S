@@ -25,6 +25,11 @@
             // 🌟 存入内存沙盒
             if (window.ConfigManager) window.ConfigManager.set('config', 'playback.last_active.engine', name);
             window.isWebDAVMode = (name === 'WebDAV');
+
+            // 🌟 跟进上游 v1.5：切换引擎时刷新排序按钮的显示与隐藏
+            if (window.currentPlaylist === '在线资源' && window.SortEngine) {
+                window.SortEngine.resetStateOnPlaylistChange('在线资源');
+            }
             return true;
         }
     };
@@ -99,13 +104,23 @@
         save: function(type, textOrName, id, platform, action) {
             const engine = window.PluginManager.currentEngineName;
             let history = JSON.parse(localStorage.getItem('iwebplayer-s.search_history') || '[]');
+
+            // 🌟 跟进上游 v1.5：同一歌单重存时，把之前记下的排序偏好继承过来
+            let preservedSort = null;
             history = history.filter(h => {
                 if (type === 'keyword' && h.type === 'keyword') return h.text !== textOrName;
-                if (type === 'playlist' && h.type === 'playlist') return h.id !== id;
+                if (type === 'playlist' && h.type === 'playlist') {
+                    if (h.id === id) {
+                        if (h.sort) preservedSort = h.sort;
+                        return false;
+                    }
+                    return true;
+                }
                 return true;
             });
             const newItem = { type, engine, platform: platform || '', action: action || 'song' };
             if (type === 'keyword') newItem.text = textOrName; else { newItem.name = textOrName; newItem.id = id; }
+            if (preservedSort) newItem.sort = preservedSort;
             history.unshift(newItem);
             if (history.length > 10) history = history.slice(0, 10);
             localStorage.setItem('iwebplayer-s.search_history', JSON.stringify(history));
@@ -348,6 +363,24 @@
        }
     };
     window.restoreOnlineView = async function() {
+        // 🌟 跟进上游 v1.5：从快捷入口回来时，底层 currentPlaylist 可能还停在本地歌单
+        if (window.currentPlaylist !== '在线资源') {
+            window.currentPlaylist = '在线资源';
+            window.consecutiveFailures = 0;
+            const playlistVal = document.getElementById('playlist-val');
+            if (playlistVal && typeof window.formatPlaylistTextWithTags === 'function') {
+                playlistVal.innerHTML = window.formatPlaylistTextWithTags('在线资源', window.getMergedSongList('在线资源').length);
+            }
+            const playlistOpts = document.getElementById('playlist-opts');
+            if (playlistOpts) {
+                playlistOpts.querySelectorAll('.select-option').forEach(el => el.classList.remove('active'));
+                const targetOpt = playlistOpts.querySelector('.select-option[data-key="在线资源"]');
+                if (targetOpt) targetOpt.classList.add('active');
+            }
+            if (typeof window.updateSearchUI === 'function') window.updateSearchUI('在线资源');
+            if (window.SortEngine) window.SortEngine.resetStateOnPlaylistChange('在线资源');
+        }
+
         const oState = window.StateManager.getState();
         const grid = document.getElementById('playlist-grid');
         const list = document.getElementById('playlist');
@@ -510,11 +543,14 @@
                         if (list) list.style.display = 'block';
                         window.renderPlaylist();
                     } else {
+                        window.currentOnlineView = 'song';
                         window.renderPlaylist();
                         const plVal = document.getElementById('playlist-val');
                         if (plVal) plVal.innerHTML = window.formatPlaylistText('在线资源', window.songList.length);
                         if (!isLoadMore) window.SnapshotManager.saveSnapshot('song_list', list.innerHTML, window.songList);
                     }
+                    // 🌟 跟进上游 v1.5：列表出来了，通知排序引擎按当前视图显形/隐藏
+                    if (window.SortEngine) window.SortEngine.resetStateOnPlaylistChange('在线资源');
                 } else {
                     if (!isLoadMore) {
                         // 🌟 确保隐藏网格，避免干扰
@@ -525,6 +561,10 @@
                     else { hasMoreOnlineSearch = false; window.showToast("已经是最后一页啦"); }
                 }
             } else {
+                // 🌟 跟进上游 v1.5：只要是「搜单」，先把排序栏收起（此时还没有可排序的歌曲列表）
+                window.currentOnlineView = 'playlist';
+                if (window.SortEngine) window.SortEngine.resetStateOnPlaylistChange('在线资源');
+
                 const res = await engine.searchPlaylist(keyword, source, currentLxPlaylistPage);
                 if (res.list && res.list.length > 0) {
                     if (!isLoadMore) {
@@ -581,8 +621,9 @@
                 view: 'detail', detail_id: id, detail_name: name, detail_source: source,
                 keyword: window._lastOnlineKeyword || searchInputEl?.value.trim() || oState.keyword || ''
             });
-            window.HistoryManager.save('playlist', name, id, source, 'playlist');
         }
+        // 🌟 跟进上游 v1.5：不论是否从历史点进来都重存一次（去重并移到最新）
+        window.HistoryManager.save('playlist', name, id, source, 'playlist');
 
         if (searchInputEl) searchInputEl.blur();
         window.currentOnlineView = 'detail';
@@ -601,6 +642,22 @@
         try {
             const songs = await engine.getPlaylistDetail(id, source, 1);
             if (songs && songs.length > 0) {
+                // 🌟 跟进上游 v1.5：LXMusic 歌单详情按「搜索历史里记的排序」恢复顺序
+                if (window.PluginManager && window.PluginManager.currentEngineName === 'LXMusic') {
+                    try {
+                        const history = JSON.parse(localStorage.getItem('iwebplayer-s.search_history') || '[]');
+                        const item = history.find(h => h.type === 'playlist' && (h.id === id || h.name === name));
+                        if (item && item.sort && item.sort.type && item.sort.type !== 'random') {
+                            const stype = item.sort.type;
+                            const sorder = item.sort.order || 'asc';
+                            songs.sort((a, b) => {
+                                const valA = String(stype === 'song' || stype === 'name' ? (a.title || "") : (a.artist || ""));
+                                const valB = String(stype === 'song' || stype === 'name' ? (b.title || "") : (b.artist || ""));
+                                return sorder === 'asc' ? valA.localeCompare(valB, 'zh-CN') : valB.localeCompare(valA, 'zh-CN');
+                            });
+                        }
+                    } catch (e) {}
+                }
                 window.songList = songs; window.allPlaylists['在线资源'] = window.songList; window.renderPlaylist();
                 const plVal = document.getElementById('playlist-val');
                 if (plVal) {
@@ -770,6 +827,18 @@
         if (backBtn) {
             e.stopPropagation(); e.preventDefault();
             window.deadSongIndexes = {};
+
+            // 🌟 跟进上游 v1.5：点返回时强制收起排序栏并重置菜单高亮
+            const sortToolbar = document.getElementById('playlist-sort-toolbar');
+            if (sortToolbar && sortToolbar.style.display === 'flex') {
+                if (window.SortEngine) window.SortEngine.setToolbarVisible(false);
+                else sortToolbar.style.display = 'none';
+                const menuSortPlaylist = document.getElementById('menu-sort-playlist');
+                if (menuSortPlaylist) {
+                    menuSortPlaylist.style.color = '';
+                    menuSortPlaylist.style.fontWeight = 'normal';
+                }
+            }
 
             // 🌟 物理隔离：WebDAV 专属极速返回（直达网盘海报墙或搜索结果）
             if (window.PluginManager.currentEngineName === 'WebDAV') {
@@ -941,7 +1010,7 @@
                 name: folderName, song_count: window.webdavData.library[folderName].length, cover_url: ''
             }));
 
-            if (window.currentPlaylist === '在线资源') {
+            if (window.isWebDAVMode && window.currentPlaylist === '在线资源') {
                 const oState = window.getOnlineState();
                 if (oState.view === 'detail' && oState.detail_name && window.webdavData.library[oState.detail_name]) {
                     window.renderWebDavFolder(oState.detail_name, window.webdavData.library[oState.detail_name], false, true);
@@ -970,9 +1039,11 @@
             let metaSongs = 0;
             let metaTime = '-';
 
-            // 🌟 智能解包：支持带 metadata 的新格式与老格式
+            // 🌟 智能解包：支持带 metadata / sorts 的新格式与老格式
+            let savedSorts = {};
             if (rawData && rawData.library) {
                 libraryData = rawData.library;
+                savedSorts = rawData.sorts || {};
                 metaFolders = rawData.folders || Object.keys(libraryData).length;
                 metaSongs = rawData.songs || 0;
                 metaTime = rawData.time || '-';
@@ -981,6 +1052,39 @@
                 metaFolders = Object.keys(libraryData).length;
                 for (const k in libraryData) {
                     if (Array.isArray(libraryData[k])) metaSongs += libraryData[k].length;
+                }
+            }
+            window.webdavData.sortsPool = window.webdavData.sortsPool || {};
+            window.webdavData.sortsPool[serverName] = savedSorts;
+
+            // 🌟 跟进上游 v1.5：中文拼音排序二次校准（后端 JS 引擎没有完整拼音字典）
+            if (savedSorts && typeof savedSorts === 'object') {
+                const cleanArtist = (v) => {
+                    const s = v ? String(v).trim() : '';
+                    return (s === '未知歌手' || s === '未知') ? '' : s;
+                };
+                const getDavFileName = (s) => {
+                    const rawId = s && s.id ? String(s.id).trim() : '';
+                    if (!rawId || rawId.startsWith('dav_temp_')) return '';
+                    return rawId.split('/').pop() || '';
+                };
+                for (const [folderName, rule] of Object.entries(savedSorts)) {
+                    const arr = libraryData[folderName];
+                    if (!Array.isArray(arr) || arr.length <= 1 || !rule || !rule.type || rule.type === 'random') continue;
+                    const stype = rule.type;
+                    const sorder = rule.order || 'asc';
+                    arr.sort((a, b) => {
+                        let valA = '', valB = '';
+                        if (stype === 'name') { valA = getDavFileName(a); valB = getDavFileName(b); }
+                        else if (stype === 'song') { valA = a.title ? String(a.title).trim() : ''; valB = b.title ? String(b.title).trim() : ''; }
+                        else if (stype === 'artist') { valA = cleanArtist(a.artist); valB = cleanArtist(b.artist); }
+                        else return 0;
+
+                        if (!valA && valB) return 1;
+                        if (valA && !valB) return -1;
+                        if (!valA && !valB) return 0;
+                        return sorder === 'asc' ? valA.localeCompare(valB, 'zh-CN') : valB.localeCompare(valA, 'zh-CN');
+                    });
                 }
             }
 
@@ -1004,7 +1108,7 @@
                 name: folderName, song_count: libraryData[folderName].length, cover_url: ''
             }));
 
-            if (window.currentPlaylist === '在线资源') {
+            if (window.isWebDAVMode && window.currentPlaylist === '在线资源') {
                 const oState = window.getOnlineState();
                 if (oState.view === 'detail' && oState.detail_name && libraryData[oState.detail_name]) {
                     window.renderWebDavFolder(oState.detail_name, libraryData[oState.detail_name], false, true);
@@ -1026,6 +1130,18 @@
     };
 
     window.renderWebDavFolder = function(folderName, songs, isSearch = false, isHistory = false) {
+        // 🌟 跟进上游 v1.5：从搜索页进文件夹时，顺手收起残留的排序栏
+        const sortToolbar = document.getElementById('playlist-sort-toolbar');
+        if (sortToolbar && sortToolbar.style.display === 'flex') {
+            if (window.SortEngine) window.SortEngine.setToolbarVisible(false);
+            else sortToolbar.style.display = 'none';
+            const menuSortPlaylist = document.getElementById('menu-sort-playlist');
+            if (menuSortPlaylist) {
+                menuSortPlaylist.style.color = '';
+                menuSortPlaylist.style.fontWeight = 'normal';
+            }
+        }
+
         window.currentOnlineView = 'detail';
         window.setOnlineState({ view: 'detail', detail_name: folderName });
         window.refreshOnlineUI();
@@ -1039,8 +1155,10 @@
         if(grid) grid.style.display = 'none';
         if(list) list.style.display = 'block';
 
-        window.songList = songs;
-        window.allPlaylists['在线资源'] = songs;
+        // 🌟 跟进上游 v1.5：浅拷贝隔离 —— 点「随机」只打乱当前视图，退出重进恢复落盘顺序
+        const viewSongs = Array.isArray(songs) ? [...songs] : [];
+        window.songList = viewSongs;
+        window.allPlaylists['在线资源'] = viewSongs;
 
         if (!isSearch && !isHistory && typeof window.saveSearchHistory === 'function') {
             window.saveSearchHistory({ type: 'playlist', id: folderName, name: folderName, engine: 'WebDAV', platform: window.webdavData.currentServer || '' });
